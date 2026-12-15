@@ -7,27 +7,34 @@ on:
     branches: [main, develop]
 
 env:
-  # The L7 WAF dependency (github.com/corazawaf/coraza/v3) raises the repo Go
-  # floor to 1.25 (go.mod: go 1.25.0 + toolchain go1.25.4). Keep this in sync.
-  GO_VERSION: '1.25'
+  # Keep the CI patch version in sync with the go.mod toolchain.
+  GO_VERSION: '1.26.12'
 
 jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
 
-      - name: golangci-lint
-        uses: golangci/golangci-lint-action@v4
-        with:
-          version: latest
-          args: --timeout=5m
+      - name: Build and run golangci-lint
+        env:
+          GOTOOLCHAIN: local
+          GOBIN: ${{ runner.temp }}/bin
+        run: |
+          go mod download
+          go mod verify
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+          "$GOBIN/golangci-lint" run --timeout=5m
 
   release-lint:
     name: Release Config Lint
