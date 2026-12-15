@@ -116,30 +116,11 @@ func (s *DHTNodeSelector) GetNodeByID(ctx context.Context, nodeID types.NodeID) 
 		return nil, fmt.Errorf("DHT not initialized")
 	}
 
-	// Check local peer cache first
-	node, exists := s.dht.GetPeer(nodeID)
-	if exists {
-		return node, nil
-	}
-
-	// Try to find via DHT
-	nodes, err := s.dht.FindNode(ctx, nodeID)
+	node, err := s.dht.LookupNode(ctx, nodeID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find node: %w", err)
 	}
-
-	if len(nodes) == 0 {
-		return nil, fmt.Errorf("node not found: %s", nodeID.String())
-	}
-
-	// Return the first match (should be exact match)
-	for _, n := range nodes {
-		if n.ID == nodeID {
-			return n, nil
-		}
-	}
-
-	return nodes[0], nil
+	return node, nil
 }
 
 // nodeCandidate holds a node with its selection score

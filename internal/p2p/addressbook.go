@@ -180,16 +180,10 @@ func (ab *AddressBook) CleanStale(maxAge time.Duration) {
 // Save persists the address book to a JSON file using an atomic write
 // (write to .tmp then rename).
 func (ab *AddressBook) Save(path string) error {
-	ab.mu.RLock()
-	entries := make([]*AddressEntry, 0, len(ab.entries))
-	for _, entry := range ab.entries {
-		cp := *entry
-		cp.Addrs = make([]string, len(entry.Addrs))
-		copy(cp.Addrs, entry.Addrs)
-		entries = append(entries, &cp)
-	}
-	ab.mu.RUnlock()
+	return saveAddressEntries(path, ab.GetPeers())
+}
 
+func saveAddressEntries(path string, entries []*AddressEntry) error {
 	data, err := json.MarshalIndent(entries, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal address book: %w", err)
@@ -246,6 +240,9 @@ func (ab *AddressBook) Load(path string) error {
 
 	ab.entries = make(map[peer.ID]*AddressEntry, len(entries))
 	for _, entry := range entries {
+		if entry == nil || entry.PeerID == "" {
+			continue
+		}
 		ab.entries[entry.PeerID] = entry
 	}
 

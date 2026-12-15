@@ -202,7 +202,6 @@ func main() {
 	// C1: Load persisted state from data dir
 	stateDir := filepath.Join(cfg.Daemon.DataDir, "state")
 	banListPath := filepath.Join(stateDir, "banlist.json")
-	addressBookPath := filepath.Join(stateDir, "addressbook.json")
 	certPinsPath := filepath.Join(stateDir, "certpins.json")
 
 	// Create and load ban list
@@ -212,13 +211,6 @@ func main() {
 			logging.Err(err), logging.Component("daemon"))
 	}
 	node.Router().SetBanList(banList)
-
-	// Create and load address book
-	addressBook := p2p.NewAddressBook()
-	if err := addressBook.Load(addressBookPath); err != nil {
-		logging.Warn("failed to load address book, starting fresh",
-			logging.Err(err), logging.Component("daemon"))
-	}
 
 	// Load cert pin store (already created inside node)
 	if certPinStore := node.CertPinStore(); certPinStore != nil {
@@ -1112,9 +1104,6 @@ func main() {
 		logging.Info("saving persisted state...", logging.Component("daemon"))
 		if err := banList.Save(banListPath); err != nil {
 			logging.Error("failed to save ban list", logging.Err(err), logging.Component("daemon"))
-		}
-		if err := addressBook.Save(addressBookPath); err != nil {
-			logging.Error("failed to save address book", logging.Err(err), logging.Component("daemon"))
 		}
 		if certPinStore := node.CertPinStore(); certPinStore != nil {
 			if err := certPinStore.Save(certPinsPath); err != nil {

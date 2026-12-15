@@ -3,21 +3,21 @@ package p2p
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
+	dht "github.com/libp2p/go-libp2p-kad-dht"
+	"github.com/libp2p/go-libp2p-kad-dht/dual"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/libp2p/go-libp2p/p2p/discovery/mdns"
-	dht "github.com/libp2p/go-libp2p-kad-dht"
-	"github.com/libp2p/go-libp2p-kad-dht/dual"
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/moltbunker/moltbunker/internal/identity"
@@ -29,7 +29,7 @@ import (
 // DHTConfig contains DHT configuration
 type DHTConfig struct {
 	Port           int
-	BootstrapPeers []string
+	BootstrapPeers []string // Explicit peers override discovery and saved addresses.
 	EnableMDNS     bool
 	EnableNAT      bool // Enable NAT traversal (AutoNAT, port mapping, relay, hole punching)
 	ExternalIP     string
@@ -46,23 +46,23 @@ type DHTConfig struct {
 	AddressBookPath string
 
 	// DNSBootstrap configures DNS-based bootstrap peer resolution.
-	// When set, bootstrap peers are resolved via DNS TXT records at
-	// _dnsaddr.<domain> before falling back to static peers.
+	// Try DNS, HTTP and static peers in order until a connection succeeds.
 	// If nil, the default BootstrapConfig is used for DNS resolution.
 	DNSBootstrap *BootstrapConfig
 }
 
 // DHT implements Kademlia DHT for node discovery
 type DHT struct {
-	host        host.Host
-	dht         *dual.DHT
-	mdns        mdns.Service
-	peers       map[types.NodeID]*types.Node
-	peersMu     sync.RWMutex
-	config      *DHTConfig
-	keyManager  *identity.KeyManager
-	localNode   *types.Node
-	addressBook *AddressBook
+	host            host.Host
+	dht             *dual.DHT
+	mdns            mdns.Service
+	peers           map[types.NodeID]*types.Node
+	peersMu         sync.RWMutex
+	config          *DHTConfig
+	keyManager      *identity.KeyManager
+	localNode       *types.Node
+	addressBook     *AddressBook
+	addressBookPath string
 
 	// Callbacks
 	onPeerConnected    func(*types.Node)
@@ -70,9 +70,7 @@ type DHT struct {
 }
 
 // DefaultBootstrapPeers returns default bootstrap peers.
-// It resolves DNS-based bootstrap via /dnsaddr/bootstrap.moltbunker.com.
-// If DNS resolution fails, returns an empty list — the node will still
-// discover peers via mDNS (LAN) and the persisted address book.
+// It returns the first usable addresses from DNS or HTTP.
 // We intentionally do NOT fall back to public IPFS/libp2p bootstrap nodes
 // to avoid untrusted peers polluting our routing table.
 func DefaultBootstrapPeers() []string {
@@ -81,27 +79,30 @@ func DefaultBootstrapPeers() []string {
 		return resolved
 	}
 
-	logging.Info("no bootstrap peers resolved via DNS, relying on mDNS and address book",
+	logging.Info("no bootstrap peers resolved",
 		logging.Component("dht"))
 	return []string{}
+}
+
+// Both networks use peer routing. Neither needs content provider records.
+func newPeerDHT(h host.Host) (*dual.DHT, error) {
+	return dual.New(h, dual.DHTOption(
+		dht.Mode(dht.ModeAutoServer),
+		dht.ProtocolPrefix("/moltbunker"),
+		dht.BucketSize(20),
+		dht.DisableProviders(),
+	))
 }
 
 // NewDHT creates a new DHT instance
 func NewDHT(ctx context.Context, config *DHTConfig, keyManager *identity.KeyManager) (*DHT, error) {
 	if config == nil {
 		config = &DHTConfig{
-			Port:           9000,
-			BootstrapPeers: DefaultBootstrapPeers(),
-			EnableMDNS:     true,
-			EnableNAT:      true,
-			MaxPeers:       50,
+			Port:       9000,
+			EnableMDNS: true,
+			EnableNAT:  true,
+			MaxPeers:   50,
 		}
-	}
-
-	// Resolve bootstrap peers via DNS if DNSBootstrap is configured
-	// and no explicit BootstrapPeers are set
-	if len(config.BootstrapPeers) == 0 && config.DNSBootstrap != nil {
-		config.BootstrapPeers = BootstrapPeerStrings(config.DNSBootstrap)
 	}
 
 	// Build listen addresses
@@ -144,7 +145,7 @@ func NewDHT(ctx context.Context, config *DHTConfig, keyManager *identity.KeyMana
 	// Enable NAT traversal options when configured
 	if config.EnableNAT {
 		opts = append(opts,
-			libp2p.NATPortMap(),        // Automatic port mapping via UPnP/NAT-PMP
+			libp2p.NATPortMap(),         // Automatic port mapping via UPnP/NAT-PMP
 			libp2p.EnableNATService(),   // Help other nodes determine their NAT status
 			libp2p.EnableRelay(),        // Act as a relay for nodes behind NAT
 			libp2p.EnableHolePunching(), // Direct connection upgrade via hole punching
@@ -185,14 +186,11 @@ func NewDHT(ctx context.Context, config *DHTConfig, keyManager *identity.KeyMana
 		return nil, fmt.Errorf("failed to create libp2p host: %w", err)
 	}
 
-	// Create dual DHT
-	dhtInstance, err := dual.New(h,
-		dual.DHTOption(
-			dht.Mode(dht.ModeAutoServer),
-			dht.ProtocolPrefix("/moltbunker"),
-			dht.BucketSize(20),
-		),
-	)
+	return newDHTWithHost(ctx, config, keyManager, h)
+}
+
+func newDHTWithHost(ctx context.Context, config *DHTConfig, keyManager *identity.KeyManager, h host.Host) (*DHT, error) {
+	dhtInstance, err := newPeerDHT(h)
 	if err != nil {
 		_ = h.Close()
 		return nil, fmt.Errorf("failed to create DHT: %w", err)
@@ -210,12 +208,12 @@ func NewDHT(ctx context.Context, config *DHTConfig, keyManager *identity.KeyMana
 	// Create local node info
 	d.localNode = d.createLocalNode()
 
-	// Load address book from disk and connect to known peers before DHT bootstrap
+	// Preserve an unreadable address book instead of overwriting it on shutdown.
 	if config.AddressBookPath != "" {
 		if err := d.addressBook.Load(config.AddressBookPath); err != nil {
 			logging.Warn("failed to load address book", "error", err, logging.Component("dht"))
 		} else {
-			d.connectFromAddressBook(ctx)
+			d.addressBookPath = config.AddressBookPath
 		}
 	}
 
@@ -238,11 +236,12 @@ func NewDHT(ctx context.Context, config *DHTConfig, keyManager *identity.KeyMana
 		}
 	}
 
-	// Bootstrap
+	// Offline startup is allowed, but a canceled caller no longer needs a host.
 	if err := d.Bootstrap(ctx); err != nil {
-		// Bootstrap failure is non-fatal - we might still get peers via mDNS
-		// Error is ignored as this is expected in some network configurations
-		_ = err
+		if ctx.Err() != nil {
+			return nil, errors.Join(ctx.Err(), d.Close())
+		}
+		logging.Warn("peer discovery started in degraded mode", logging.Err(err), logging.Component("dht"))
 	}
 
 	return d, nil
@@ -255,10 +254,7 @@ func (d *DHT) createLocalNode() *types.Node {
 	if d.keyManager != nil {
 		nodeID = d.keyManager.NodeID()
 	} else {
-		// Derive from peer ID
-		peerIDBytes := []byte(d.host.ID())
-		hash := sha256.Sum256(peerIDBytes)
-		nodeID = types.NodeID(hash)
+		nodeID = nodeIDForPeer(d.host.ID())
 	}
 
 	// Get addresses
@@ -291,56 +287,72 @@ func (d *DHT) createLocalNode() *types.Node {
 	}
 }
 
-// Bootstrap connects to bootstrap nodes
+// Bootstrap tries the next source if a whole set of resolved peers is unreachable.
 func (d *DHT) Bootstrap(ctx context.Context) error {
-	bootstrapPeers := d.config.BootstrapPeers
-	if len(bootstrapPeers) == 0 {
-		bootstrapPeers = DefaultBootstrapPeers()
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+
+	cfg := d.config.DNSBootstrap
+	explicit := len(d.config.BootstrapPeers) > 0
+	if explicit {
+		cfg = &BootstrapConfig{StaticPeers: d.config.BootstrapPeers}
 	}
-
-	var wg sync.WaitGroup
-	var connectedCount int
-	var mu sync.Mutex
-
-	for _, addrStr := range bootstrapPeers {
-		peerInfo, err := peer.AddrInfoFromString(addrStr)
-		if err != nil {
-			continue
-		}
-
-		// Add bootstrap peers to address book
-		d.addressBook.AddPeer(peerInfo.ID, peerInfo.Addrs, "bootstrap")
-
-		wg.Add(1)
-		pi := *peerInfo
-		util.SafeGoWithName("dht-bootstrap-connect", func() {
-			defer wg.Done()
-
-			connectCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			defer cancel()
-
-			d.host.Peerstore().AddAddrs(pi.ID, pi.Addrs, peerstore.PermanentAddrTTL)
-
-			if err := d.host.Connect(connectCtx, pi); err != nil {
-				d.addressBook.RecordConnectionAttempt(pi.ID, false)
-				return
-			}
-
-			d.addressBook.RecordConnectionAttempt(pi.ID, true)
-			mu.Lock()
-			connectedCount++
-			mu.Unlock()
-		})
+	connected := tryBootstrapSources(ctx, cfg, func(peers []peer.AddrInfo) bool {
+		return d.connectBootstrapPeers(ctx, peers)
+	})
+	if !connected && !explicit && ctx.Err() == nil {
+		connected = d.connectBootstrapPeers(ctx, d.savedBootstrapPeers())
 	}
-
-	wg.Wait()
-
-	// Bootstrap the DHT
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := d.dht.Bootstrap(ctx); err != nil {
 		return fmt.Errorf("DHT bootstrap failed: %w", err)
 	}
-
+	if !connected {
+		return errors.New("no bootstrap peers connected")
+	}
 	return nil
+}
+
+// Share a time budget across each source so slow peers cannot block fallback.
+func (d *DHT) connectBootstrapPeers(ctx context.Context, peers []peer.AddrInfo) bool {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 4)
+dial:
+	for _, pi := range peers {
+		if pi.ID == d.host.ID() || len(pi.Addrs) == 0 {
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			break dial
+		}
+		wg.Add(1)
+		util.SafeGoWithName("dht-bootstrap-connect", func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			if ctx.Err() != nil {
+				return
+			}
+			err := d.host.Connect(ctx, pi)
+			if err == nil {
+				d.addressBook.AddPeer(pi.ID, pi.Addrs, "bootstrap")
+			}
+			d.addressBook.RecordConnectionAttempt(pi.ID, err == nil)
+		})
+	}
+	wg.Wait()
+	for _, pi := range peers {
+		if pi.ID != d.host.ID() && d.host.Network().Connectedness(pi.ID) == network.Connected {
+			return true
+		}
+	}
+	return false
 }
 
 // handlePeerConnected handles new peer connections
@@ -349,6 +361,7 @@ func (d *DHT) handlePeerConnected(peerID peer.ID) {
 
 	d.peersMu.Lock()
 	d.peers[node.ID] = node
+	callback := d.onPeerConnected
 	d.peersMu.Unlock()
 
 	// Track in address book
@@ -357,8 +370,8 @@ func (d *DHT) handlePeerConnected(peerID peer.ID) {
 		d.addressBook.AddPeer(peerID, addrs, "dht")
 	}
 
-	if d.onPeerConnected != nil {
-		d.onPeerConnected(node)
+	if callback != nil {
+		callback(node)
 	}
 }
 
@@ -368,24 +381,35 @@ func (d *DHT) handlePeerDisconnected(peerID peer.ID) {
 
 	d.peersMu.Lock()
 	delete(d.peers, node.ID)
+	callback := d.onPeerDisconnected
 	d.peersMu.Unlock()
 
 	// Update last seen in address book (peer was known until now)
 	d.addressBook.UpdateLastSeen(peerID)
 
-	if d.onPeerDisconnected != nil {
-		d.onPeerDisconnected(node)
+	if callback != nil {
+		callback(node)
 	}
 }
 
 // peerIDToNode converts a peer.ID to a types.Node
 func (d *DHT) peerIDToNode(peerID peer.ID) *types.Node {
-	// Get peer addresses
-	addrs := d.host.Peerstore().Addrs(peerID)
+	node := nodeFromPeerInfo(peer.AddrInfo{ID: peerID, Addrs: d.host.Peerstore().Addrs(peerID)})
+	ip, err := netip.ParseAddr(extractIPFromMultiaddr(node.Address))
+	if err == nil && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+		if loc, err := NewGeoLocator().GetLocationFromIP(ip.String()); err == nil && loc != nil {
+			node.Country = loc.Country
+			node.Region = GetRegionFromCountry(loc.Country)
+		}
+	}
+	return node
+}
+
+func nodeFromPeerInfo(info peer.AddrInfo) *types.Node {
 	address := ""
 	port := 0
 
-	for _, addr := range addrs {
+	for _, addr := range info.Addrs {
 		addrStr := addr.String()
 		// Parse address to extract IP and port
 		if strings.Contains(addrStr, "/tcp/") {
@@ -403,28 +427,10 @@ func (d *DHT) peerIDToNode(peerID peer.ID) *types.Node {
 		}
 	}
 
-	// Create NodeID from peer ID
-	var nodeID types.NodeID
-	peerIDBytes := []byte(peerID)
-	hash := sha256.Sum256(peerIDBytes)
-	nodeID = types.NodeID(hash)
-
-	// Try to get geolocation
-	geolocator := NewGeoLocator()
-	var country, region string
-	if ip := extractIPFromMultiaddr(address); ip != "" {
-		if loc, err := geolocator.GetLocationFromIP(ip); err == nil && loc != nil {
-			country = loc.Country
-			region = GetRegionFromCountry(country)
-		}
-	}
-
 	return &types.Node{
-		ID:       nodeID,
+		ID:       nodeIDForPeer(info.ID),
 		Address:  address,
 		Port:     port,
-		Country:  country,
-		Region:   region,
 		LastSeen: time.Now(),
 		Capabilities: types.NodeCapabilities{
 			ContainerRuntime: true,
@@ -445,32 +451,52 @@ func extractIPFromMultiaddr(addr string) string {
 	return ""
 }
 
-// FindNode finds nodes close to a given node ID
-func (d *DHT) FindNode(ctx context.Context, targetID types.NodeID) ([]*types.Node, error) {
-	// First check our local peer cache
-	d.peersMu.RLock()
-	if node, exists := d.peers[targetID]; exists {
-		d.peersMu.RUnlock()
-		return []*types.Node{node}, nil
+func nodeIDForPeer(id peer.ID) types.NodeID {
+	return sha256.Sum256([]byte(id))
+}
+
+// LookupNode resolves a single recipient. An application node ID is a digest,
+// so it cannot be decoded into a libp2p peer ID.
+func (d *DHT) LookupNode(ctx context.Context, targetID types.NodeID) (*types.Node, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	d.peersMu.RUnlock()
+	if node, ok := d.GetPeer(targetID); ok && node != nil && node.ID == targetID {
+		return node, nil
+	}
 
-	// Search via DHT
-	targetIDStr := hex.EncodeToString(targetID[:])
-	peerID, err := peer.Decode(targetIDStr)
-	if err == nil {
-		// Try to find the specific peer
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-
-		peerInfo, err := d.dht.FindPeer(ctx, peerID)
-		if err == nil {
-			node := d.peerIDToNode(peerInfo.ID)
-			return []*types.Node{node}, nil
+	// Only query libp2p for a known peer whose derived ID matches the request.
+	if d.host != nil && d.dht != nil {
+		for _, id := range d.host.Peerstore().Peers() {
+			if id == d.host.ID() || nodeIDForPeer(id) != targetID {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			info, err := d.dht.FindPeer(ctx, id)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if err != nil {
+				return nil, fmt.Errorf("find peer: %w", err)
+			}
+			if info.ID == id {
+				return nodeFromPeerInfo(info), nil
+			}
+			break
 		}
 	}
+	return nil, fmt.Errorf("peer not found: %s", targetID.String()[:16])
+}
 
-	// Return all connected peers
+// FindNode returns discovery candidates. Directed callers must use LookupNode.
+func (d *DHT) FindNode(ctx context.Context, targetID types.NodeID) ([]*types.Node, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if node, ok := d.GetPeer(targetID); ok && node != nil && node.ID == targetID {
+		return []*types.Node{node}, nil
+	}
 	return d.GetConnectedPeers(), nil
 }
 
@@ -532,11 +558,15 @@ func (d *DHT) PeerCount() int {
 
 // SetPeerConnectedCallback sets the callback for peer connections
 func (d *DHT) SetPeerConnectedCallback(cb func(*types.Node)) {
+	d.peersMu.Lock()
+	defer d.peersMu.Unlock()
 	d.onPeerConnected = cb
 }
 
 // SetPeerDisconnectedCallback sets the callback for peer disconnections
 func (d *DHT) SetPeerDisconnectedCallback(cb func(*types.Node)) {
+	d.peersMu.Lock()
+	defer d.peersMu.Unlock()
 	d.onPeerDisconnected = cb
 }
 
@@ -574,63 +604,35 @@ func (d *DHT) AddressBook() *AddressBook {
 	return d.addressBook
 }
 
-// connectFromAddressBook connects to the best known peers from the persisted
-// address book. This is called on startup before DHT bootstrap to quickly
-// reconnect to previously known peers.
-func (d *DHT) connectFromAddressBook(ctx context.Context) {
-	entries := d.addressBook.GetBestPeers(d.config.MaxPeers)
-	if len(entries) == 0 {
-		return
+// Only retry peers we have dialed successfully, never arbitrary inbound peers.
+func (d *DHT) savedEntries() []*AddressEntry {
+	limit := d.config.MaxPeers
+	if limit <= 0 {
+		limit = 50
 	}
-
-	logging.Info("connecting to peers from address book",
-		"peers", len(entries),
-		logging.Component("dht"))
-
-	var connected, failed int
-	for _, entry := range entries {
-		// Skip ourselves
-		if entry.PeerID == d.host.ID() {
-			continue
+	saved := make([]*AddressEntry, 0)
+	for _, entry := range d.addressBook.GetBestPeers(limit) {
+		if entry.ConnSuccess > 0 && entry.PeerID != d.host.ID() {
+			saved = append(saved, entry)
 		}
+	}
+	return saved
+}
 
-		// Parse multiaddresses
-		var addrs []ma.Multiaddr
-		for _, addrStr := range entry.Addrs {
-			maddr, err := ma.NewMultiaddr(addrStr)
-			if err != nil {
-				continue
+func (d *DHT) savedBootstrapPeers() []peer.AddrInfo {
+	var peers []peer.AddrInfo
+	for _, entry := range d.savedEntries() {
+		pi := peer.AddrInfo{ID: entry.PeerID}
+		for _, raw := range entry.Addrs {
+			if addr, err := ma.NewMultiaddr(raw); err == nil {
+				pi.Addrs = append(pi.Addrs, addr)
 			}
-			addrs = append(addrs, maddr)
 		}
-		if len(addrs) == 0 {
-			continue
-		}
-
-		// Add addresses to the peerstore
-		d.host.Peerstore().AddAddrs(entry.PeerID, addrs, peerstore.PermanentAddrTTL)
-
-		// Attempt connection with a timeout
-		connectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err := d.host.Connect(connectCtx, peer.AddrInfo{
-			ID:    entry.PeerID,
-			Addrs: addrs,
-		})
-		cancel()
-
-		if err != nil {
-			d.addressBook.RecordConnectionAttempt(entry.PeerID, false)
-			failed++
-		} else {
-			d.addressBook.RecordConnectionAttempt(entry.PeerID, true)
-			connected++
+		if len(pi.Addrs) > 0 {
+			peers = append(peers, pi)
 		}
 	}
-
-	logging.Info("address book reconnection complete",
-		"connected", connected,
-		"failed", failed,
-		logging.Component("dht"))
+	return peers
 }
 
 // Close closes the DHT and its underlying libp2p host.
@@ -641,7 +643,11 @@ func (d *DHT) Close() error {
 	}
 	dhtErr := d.dht.Close()
 	hostErr := d.host.Close()
-	return errors.Join(dhtErr, hostErr)
+	var saveErr error
+	if d.addressBookPath != "" {
+		saveErr = saveAddressEntries(d.addressBookPath, d.savedEntries())
+	}
+	return errors.Join(dhtErr, hostErr, saveErr)
 }
 
 // mdnsNotifee handles mDNS peer discovery
