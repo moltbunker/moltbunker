@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -84,11 +85,10 @@ func NewNode(ctx context.Context, keyPath string, keystoreDir string, port int) 
 
 	// Initialize DHT with configuration
 	dhtConfig := &p2p.DHTConfig{
-		Port:           port,
-		BootstrapPeers: p2p.DefaultBootstrapPeers(),
-		EnableMDNS:     true,
-		EnableNAT:      true,
-		MaxPeers:       50,
+		Port:       port,
+		EnableMDNS: true,
+		EnableNAT:  true,
+		MaxPeers:   50,
 	}
 	dht, err := p2p.NewDHT(ctx, dhtConfig, keyManager)
 	if err != nil {
@@ -177,9 +177,8 @@ func NewNodeWithConfig(ctx context.Context, cfg *config.Config) (*Node, error) {
 		DNSBootstrap:   bootstrapCfg,
 	}
 
-	// Add default bootstrap peers if none configured
-	if len(dhtConfig.BootstrapPeers) == 0 {
-		dhtConfig.BootstrapPeers = p2p.BootstrapPeerStrings(bootstrapCfg)
+	if cfg.Daemon.DataDir != "" {
+		dhtConfig.AddressBookPath = filepath.Join(cfg.Daemon.DataDir, "state", "addressbook.json")
 	}
 
 	// Initialize DHT

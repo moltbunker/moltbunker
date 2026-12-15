@@ -20,6 +20,8 @@ const (
 	// DefaultDNSResolveTimeout is the timeout for DNS-based bootstrap resolution.
 	DefaultDNSResolveTimeout = 10 * time.Second
 
+	httpBootstrapTimeout = 10 * time.Second
+
 	// DefaultBootstrapDomain is the primary DNS domain for bootstrap peers.
 	DefaultBootstrapDomain = "bootstrap.moltbunker.com"
 
@@ -36,12 +38,12 @@ type BootstrapConfig struct {
 	DNSDomains []string
 
 	// HTTPEndpoints is a list of HTTP(S) URLs to query for bootstrap peers
-	// when DNS resolution fails. The endpoint must return JSON matching
+	// when DNS yields no usable peers. The endpoint must return JSON matching
 	// the BootstrapResponse format ({"peers": [...]}).
 	HTTPEndpoints []string
 
 	// StaticPeers is a list of static fallback multiaddr strings used when
-	// both DNS and HTTP resolution fail or return no results.
+	// neither DNS nor HTTP yields usable peers.
 	StaticPeers []string
 
 	// ResolveTimeout is the maximum time allowed for DNS resolution per domain.
@@ -105,7 +107,7 @@ func (bc *BootstrapConfig) getHTTPClient() httpDoer {
 	if bc.httpClient != nil {
 		return bc.httpClient
 	}
-	return &http.Client{Timeout: 10 * time.Second}
+	return &http.Client{Timeout: httpBootstrapTimeout}
 }
 
 // httpBootstrapPeer matches the JSON format returned by GET /v1/bootstrap.
@@ -125,13 +127,19 @@ type httpBootstrapResponse struct {
 // The endpoint must return JSON with {"peers": [{node_id, addrs, ...}]}.
 // Each addr entry should be a multiaddr string including /p2p/<peerID>.
 func ResolveHTTPBootstrap(url string, cfg *BootstrapConfig) ([]peer.AddrInfo, error) {
+	return resolveHTTPBootstrap(context.Background(), url, cfg)
+}
+
+func resolveHTTPBootstrap(ctx context.Context, url string, cfg *BootstrapConfig) ([]peer.AddrInfo, error) {
 	if cfg == nil {
 		cfg = DefaultBootstrapConfig()
 	}
 
 	httpClient := cfg.getHTTPClient()
 
-	req, err := http.NewRequest("GET", url, nil)
+	ctx, cancel := context.WithTimeout(ctx, httpBootstrapTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create HTTP request for %s: %w", url, err)
 	}
@@ -165,9 +173,6 @@ func ResolveHTTPBootstrap(url string, cfg *BootstrapConfig) ([]peer.AddrInfo, er
 			maddr, err := ma.NewMultiaddr(addrStr)
 			if err != nil {
 				logging.Debug("skipping invalid multiaddr from HTTP bootstrap",
-					"url", url,
-					"addr", addrStr,
-					"error", err,
 					logging.Component("bootstrap"))
 				continue
 			}
@@ -175,9 +180,6 @@ func ResolveHTTPBootstrap(url string, cfg *BootstrapConfig) ([]peer.AddrInfo, er
 			addrInfo, err := peer.AddrInfoFromP2pAddr(maddr)
 			if err != nil {
 				logging.Debug("skipping multiaddr without peer ID from HTTP bootstrap",
-					"url", url,
-					"addr", addrStr,
-					"error", err,
 					logging.Component("bootstrap"))
 				continue
 			}
@@ -203,6 +205,10 @@ func ResolveHTTPBootstrap(url string, cfg *BootstrapConfig) ([]peer.AddrInfo, er
 //
 //	dnsaddr=/ip4/1.2.3.4/tcp/9000/p2p/12D3KooW...
 func ResolveDNSBootstrap(domain string, cfg *BootstrapConfig) ([]peer.AddrInfo, error) {
+	return resolveDNSBootstrap(context.Background(), domain, cfg)
+}
+
+func resolveDNSBootstrap(ctx context.Context, domain string, cfg *BootstrapConfig) ([]peer.AddrInfo, error) {
 	if cfg == nil {
 		cfg = DefaultBootstrapConfig()
 	}
@@ -210,7 +216,7 @@ func ResolveDNSBootstrap(domain string, cfg *BootstrapConfig) ([]peer.AddrInfo, 
 	resolver := cfg.getResolver()
 	timeout := cfg.resolveTimeout()
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	lookupName := "_dnsaddr." + domain
@@ -265,96 +271,88 @@ func ResolveDNSBootstrap(domain string, cfg *BootstrapConfig) ([]peer.AddrInfo, 
 	return peers, nil
 }
 
-// ResolveBootstrapPeers resolves all configured DNS domains and combines
-// results with static fallback peers. If DNS resolution fails or returns
-// no peers, static fallback peers are used instead.
+// ResolveBootstrapPeers returns the first nonempty set of peers from DNS,
+// HTTP or the configured static addresses, in that order.
 func ResolveBootstrapPeers(cfg *BootstrapConfig) []peer.AddrInfo {
+	var result []peer.AddrInfo
+	tryBootstrapSources(context.Background(), cfg, func(peers []peer.AddrInfo) bool {
+		result = peers
+		return true
+	})
+	return result
+}
+
+// tryBootstrapSources offers each nonempty tier until try accepts one.
+// A later tier may supply a different address for an unreachable peer.
+func tryBootstrapSources(ctx context.Context, cfg *BootstrapConfig, try func([]peer.AddrInfo) bool) bool {
 	if cfg == nil {
 		cfg = DefaultBootstrapConfig()
 	}
 
-	var allPeers []peer.AddrInfo
-	seen := make(map[peer.ID]bool)
-
-	// Resolve each DNS domain
-	for _, domain := range cfg.DNSDomains {
-		resolved, err := ResolveDNSBootstrap(domain, cfg)
-		if err != nil {
-			logging.Warn("DNS bootstrap resolution failed, will use fallback",
-				"domain", domain,
-				"error", err,
-				logging.Component("bootstrap"))
-			continue
-		}
-
+	offer := func(source string, resolved []peer.AddrInfo) bool {
+		var peers []peer.AddrInfo
+		seen := make(map[peer.ID]int)
 		for _, pi := range resolved {
-			if !seen[pi.ID] {
-				seen[pi.ID] = true
-				allPeers = append(allPeers, pi)
-			}
-		}
-	}
-
-	// If DNS returned results, use them
-	if len(allPeers) > 0 {
-		logging.Info("resolved bootstrap peers via DNS",
-			"count", len(allPeers),
-			logging.Component("bootstrap"))
-		return allPeers
-	}
-
-	// Try HTTP endpoints
-	for _, url := range cfg.HTTPEndpoints {
-		resolved, err := ResolveHTTPBootstrap(url, cfg)
-		if err != nil {
-			logging.Warn("HTTP bootstrap resolution failed, will try next",
-				"url", url,
-				"error", err,
-				logging.Component("bootstrap"))
-			continue
-		}
-
-		for _, pi := range resolved {
-			if !seen[pi.ID] {
-				seen[pi.ID] = true
-				allPeers = append(allPeers, pi)
-			}
-		}
-	}
-
-	if len(allPeers) > 0 {
-		logging.Info("resolved bootstrap peers via HTTP",
-			"count", len(allPeers),
-			logging.Component("bootstrap"))
-		return allPeers
-	}
-
-	// Fallback to static peers
-	logging.Info("using static fallback bootstrap peers",
-		"count", len(cfg.StaticPeers),
-		logging.Component("bootstrap"))
-
-	for _, addrStr := range cfg.StaticPeers {
-		maddr, err := ma.NewMultiaddr(addrStr)
-		if err != nil {
-			continue
-		}
-		addrInfo, err := peer.AddrInfoFromP2pAddr(maddr)
-		if err != nil {
-			// Try parsing as a full string (e.g. /dnsaddr/...)
-			pi, parseErr := peer.AddrInfoFromString(addrStr)
-			if parseErr != nil {
+			if len(pi.Addrs) == 0 {
 				continue
 			}
-			addrInfo = pi
+			if i, ok := seen[pi.ID]; ok {
+				peers[i].Addrs = append(peers[i].Addrs, pi.Addrs...)
+			} else {
+				seen[pi.ID] = len(peers)
+				peers = append(peers, pi)
+			}
 		}
-		if !seen[addrInfo.ID] {
-			seen[addrInfo.ID] = true
-			allPeers = append(allPeers, *addrInfo)
+		if len(peers) == 0 || ctx.Err() != nil {
+			return false
+		}
+		for i := range peers {
+			peers[i].Addrs = ma.Unique(peers[i].Addrs)
+		}
+		logging.Info("resolved bootstrap peers", "source", source,
+			"count", len(peers), logging.Component("bootstrap"))
+		return try(peers) && ctx.Err() == nil
+	}
+
+	for _, source := range []struct {
+		name    string
+		targets []string
+		resolve func(context.Context, string, *BootstrapConfig) ([]peer.AddrInfo, error)
+	}{
+		{"DNS", cfg.DNSDomains, resolveDNSBootstrap},
+		{"HTTP", cfg.HTTPEndpoints, resolveHTTPBootstrap},
+	} {
+		var peers []peer.AddrInfo
+		for _, target := range source.targets {
+			if ctx.Err() != nil {
+				return false
+			}
+			resolved, err := source.resolve(ctx, target, cfg)
+			if err != nil {
+				if ctx.Err() != nil {
+					return false
+				}
+				logging.Warn("bootstrap resolution failed", "source", source.name,
+					logging.Component("bootstrap"))
+				continue
+			}
+			peers = append(peers, resolved...)
+		}
+		if offer(source.name, peers) {
+			return true
 		}
 	}
 
-	return allPeers
+	var peers []peer.AddrInfo
+	for _, addr := range cfg.StaticPeers {
+		if ctx.Err() != nil {
+			return false
+		}
+		if pi, err := peer.AddrInfoFromString(addr); err == nil {
+			peers = append(peers, *pi)
+		}
+	}
+	return offer("static", peers)
 }
 
 // BootstrapPeerStrings converts a BootstrapConfig into a list of multiaddr

@@ -192,40 +192,48 @@ func (r *Router) RegisterHandler(msgType types.MessageType, handler MessageHandl
 	r.handlers[msgType] = handler
 }
 
-// SendMessage sends a message to a peer
-func (r *Router) SendMessage(ctx context.Context, to types.NodeID, msg *types.Message) error {
+// recipient resolves one destination without falling back to nearby peers.
+func (r *Router) recipient(ctx context.Context, to types.NodeID) (*PeerConnection, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	r.peersMu.RLock()
 	peerConn, exists := r.peers[to]
 	r.peersMu.RUnlock()
 
 	if !exists {
-		// Find peer via DHT
-		nodes, err := r.dht.FindNode(ctx, to)
+		if r.dht == nil {
+			return nil, fmt.Errorf("peer not found: %s", to.String()[:16])
+		}
+		node, err := r.dht.LookupNode(ctx, to)
 		if err != nil {
-			return fmt.Errorf("failed to find peer: %w", err)
+			return nil, fmt.Errorf("failed to find peer: %w", err)
+		}
+		if r.resolveAddress(node) == "" {
+			return nil, fmt.Errorf("peer has no valid address")
 		}
 
-		if len(nodes) == 0 {
-			return fmt.Errorf("peer not found: %s", to.String()[:16])
+		// Apply the same admission policy as discovery and reuse any connection
+		// added while the lookup was in progress.
+		if !r.AddPeer(node) {
+			return nil, fmt.Errorf("peer rejected by routing table: %s", to.String()[:16])
 		}
+		r.peersMu.RLock()
+		peerConn = r.peers[to]
+		r.peersMu.RUnlock()
+	}
+	if peerConn == nil || peerConn.Node == nil || peerConn.Node.ID != to {
+		return nil, fmt.Errorf("no matching peer for recipient %s", to.String()[:16])
+	}
+	return peerConn, nil
+}
 
-		// Use the first node found
-		node := nodes[0]
-
-		// Validate address
-		if node.Address == "" && node.Port == 0 {
-			return fmt.Errorf("peer has no valid address")
-		}
-
-		peerConn = &PeerConnection{
-			Node:      node,
-			Connected: false,
-			LastSeen:  time.Now(),
-		}
-
-		r.peersMu.Lock()
-		r.peers[to] = peerConn
-		r.peersMu.Unlock()
+// SendMessage sends a message to a peer
+func (r *Router) SendMessage(ctx context.Context, to types.NodeID, msg *types.Message) error {
+	peerConn, err := r.recipient(ctx, to)
+	if err != nil {
+		return err
 	}
 
 	// Ensure we have a connection
