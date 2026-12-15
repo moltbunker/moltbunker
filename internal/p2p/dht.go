@@ -186,7 +186,7 @@ func NewDHT(ctx context.Context, config *DHTConfig, keyManager *identity.KeyMana
 	}
 
 	// Create dual DHT
-	dhtInstance, err := dual.New(ctx, h,
+	dhtInstance, err := dual.New(h,
 		dual.DHTOption(
 			dht.Mode(dht.ModeAutoServer),
 			dht.ProtocolPrefix("/moltbunker"),
